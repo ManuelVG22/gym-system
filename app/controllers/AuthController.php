@@ -1,3 +1,4 @@
+
 <?php
 require_once '../app/models/Usuario.php';
 require_once '../app/lib/TotpHelper.php';
@@ -24,43 +25,43 @@ class AuthController {
             $password = $_POST['password'] ?? '';
 
             $usuarioModel = new Usuario();
-            // El modelo devuelve un array, false, o el string 'inactivo'
             $usuario = $usuarioModel->login($email, $password);
 
             if ($usuario === 'inactivo') {
-                // CASO: Usuario desactivado
                 $error = "Cuenta inhabilitada. Contacte al administrador.";
                 require_once '../app/views/auth/login.php';
                 return;
 
             } elseif ($usuario) {
-                // CASO: Éxito en usuario/contraseña
+                // Evaluamos si el usuario ya tiene el 2FA configurado en la base de datos
+                $tiene_2fa_activo = isset($usuario['two_factor_enabled']) && 
+                                    (int)$usuario['two_factor_enabled'] === 1 && 
+                                    !empty($usuario['two_factor_secret']);
 
-                // Si el usuario tiene 2FA activo, todavía NO entra al sistema
-                if (
-                    isset($usuario['two_factor_enabled']) &&
-                    (int)$usuario['two_factor_enabled'] === 1 &&
-                    !empty($usuario['two_factor_secret'])
-                ) {
+                if ($tiene_2fa_activo) {
+                    // CASO A: Ya tiene 2FA. Va al "Limbo de Verificación"
                     $_SESSION['pending_2fa_user_id'] = $usuario['id'];
                     $_SESSION['pending_2fa_user_name'] = $usuario['nombre'];
                     $_SESSION['pending_2fa_user_rol'] = $usuario['rol'];
 
+                    // Inicializamos contadores contra fuerza bruta
+                    $_SESSION['2fa_attempts'] = 0;
+                    unset($_SESSION['2fa_lockout_time']);
+
                     header('Location: /auth/verificar2faForm');
+                    exit;
+
+                } else {
+                    // CASO B: No tiene 2FA. Va al "Limbo de Configuración" (Enforced 2FA)
+                    $_SESSION['pending_setup_2fa_user_id'] = $usuario['id'];
+                    $_SESSION['pending_setup_2fa_user_name'] = $usuario['nombre'];
+                    $_SESSION['pending_setup_2fa_user_rol'] = $usuario['rol'];
+
+                    header('Location: /auth/configurar2fa');
                     exit;
                 }
 
-                // Si no tiene 2FA, entra normal
-                session_regenerate_id(true);
-                $_SESSION['user_id'] = $usuario['id'];
-                $_SESSION['user_name'] = $usuario['nombre'];
-                $_SESSION['user_rol'] = $usuario['rol'];
-                
-                header('Location: /home/index');
-                exit;
-
             } else {
-                // CASO: Datos incorrectos
                 $error = "Correo o contraseña incorrectos.";
                 require_once '../app/views/auth/login.php';
                 return;
@@ -91,6 +92,18 @@ class AuthController {
             exit;
         }
 
+        // Configuración de Fuerza Bruta
+        $max_intentos = 3;
+        $tiempo_bloqueo = 15 * 60; // 15 minutos
+
+        // 1. Verificar si está bloqueado por intentos fallidos
+        if (isset($_SESSION['2fa_lockout_time']) && $_SESSION['2fa_lockout_time'] > time()) {
+            $tiempo_restante = ceil(($_SESSION['2fa_lockout_time'] - time()) / 60);
+            $error = "Por seguridad, la verificación está bloqueada. Intente de nuevo en $tiempo_restante minutos.";
+            require_once '../app/views/auth/verificar2fa.php';
+            return;
+        }
+
         $codigo = trim($_POST['codigo'] ?? '');
 
         if ($codigo === '') {
@@ -99,8 +112,6 @@ class AuthController {
             return;
         }
 
-        // Aquí después validaremos el TOTP real
-        // Por ahora dejamos una validación temporal para probar flujo
         $usuarioModel = new Usuario();
         $usuario = $usuarioModel->obtenerPorId($_SESSION['pending_2fa_user_id']);
 
@@ -118,14 +129,28 @@ class AuthController {
             return;
         }
 
+        // 2. Validar el TOTP
         if (!TotpHelper::verifyCode($secretPlano, $codigo)) {
-            $error = "Código de verificación inválido.";
+            // Lógica de incremento de fallos
+            $_SESSION['2fa_attempts'] = ($_SESSION['2fa_attempts'] ?? 0) + 1;
+
+            if ($_SESSION['2fa_attempts'] >= $max_intentos) {
+                $_SESSION['2fa_lockout_time'] = time() + $tiempo_bloqueo;
+                $error = "Demasiados intentos fallidos. Verificación bloqueada por 15 minutos.";
+            } else {
+                $intentos_restantes = $max_intentos - $_SESSION['2fa_attempts'];
+                $error = "Código de verificación inválido. Te quedan $intentos_restantes intento(s).";
+            }
+
             require_once '../app/views/auth/verificar2fa.php';
             return;
         }
 
-        // Si el código es válido, ahora sí se crea la sesión final
-        session_regenerate_id(true);
+        // 3. ÉXITO: Limpiamos bloqueos y destruimos el Limbo
+        unset($_SESSION['2fa_attempts']);
+        unset($_SESSION['2fa_lockout_time']);
+
+        session_regenerate_id(true); // Prevenir fijación de sesión
 
         $_SESSION['user_id'] = $_SESSION['pending_2fa_user_id'];
         $_SESSION['user_name'] = $_SESSION['pending_2fa_user_name'];
@@ -140,85 +165,107 @@ class AuthController {
     }
 
     public function logout() {
-
         session_destroy();
         header('Location: /auth/index');
         exit;
     }
 
     public function configurar2fa() {
-    if (!isset($_SESSION['user_id'])) {
-        header('Location: /auth/index');
-        exit;
+        // Permitir el acceso si ya está logueado (configuración opcional) 
+        // O si viene forzado desde el login (Limbo de Setup)
+        if (!isset($_SESSION['user_id']) && !isset($_SESSION['pending_setup_2fa_user_id'])) {
+            header('Location: /auth/index');
+            exit;
+        }
+
+        $user_id = $_SESSION['user_id'] ?? $_SESSION['pending_setup_2fa_user_id'];
+        
+        $usuarioModel = new Usuario();
+        $usuario = $usuarioModel->obtenerPorId($user_id);
+
+        if (!$usuario) {
+            header('Location: /auth/index');
+            exit;
+        }
+
+        if (!empty($usuario['two_factor_secret'])) {
+            $secretPlano = CryptoHelper::decrypt($usuario['two_factor_secret']);
+
+            if (!empty($secretPlano)) {
+                $secret = $secretPlano;
+                $otpauth = TotpHelper::getOtpAuthUrl('GymSystem', $usuario['email'], $secretPlano);
+                require_once '../app/views/auth/configurar2fa.php';
+                return;
+            }
+        }
+
+        // Generar un nuevo secreto solo si no existe uno previo
+        $secret = TotpHelper::generateSecret();
+        $usuarioModel->guardarSecret2FA($usuario['id'], $secret);
+
+        $otpauth = TotpHelper::getOtpAuthUrl('GymSystem', $usuario['email'], $secret);
+
+        require_once '../app/views/auth/configurar2fa.php';
     }
 
-    $usuarioModel = new Usuario();
-    $usuario = $usuarioModel->obtenerPorId($_SESSION['user_id']);
+    public function activar2fa() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: /auth/index');
+            exit;
+        }
 
-    if (!$usuario) {
-        header('Location: /home/index');
-        exit;
-    }
+        if (!isset($_SESSION['user_id']) && !isset($_SESSION['pending_setup_2fa_user_id'])) {
+            header('Location: /auth/index');
+            exit;
+        }
 
-    // Si ya existe un secreto guardado, NO generar otro ni resetear 2FA
-    if (!empty($usuario['two_factor_secret'])) {
-        $secretPlano = CryptoHelper::decrypt($usuario['two_factor_secret']);
+        $user_id = $_SESSION['user_id'] ?? $_SESSION['pending_setup_2fa_user_id'];
+        $codigo = trim($_POST['codigo'] ?? '');
 
-        if (!empty($secretPlano)) {
-            $secret = $secretPlano;
-            $otpauth = TotpHelper::getOtpAuthUrl('GymSystem', $usuario['email'], $secretPlano);
+        $usuarioModel = new Usuario();
+        $usuario = $usuarioModel->obtenerPorId($user_id);
+
+        if (!$usuario || empty($usuario['two_factor_secret'])) {
+            $error = "No existe un secreto configurado para activar el doble factor.";
             require_once '../app/views/auth/configurar2fa.php';
             return;
         }
-    }
 
-    // Solo si no existe secreto, generar uno nuevo
-    $secret = TotpHelper::generateSecret();
-    $usuarioModel->guardarSecret2FA($usuario['id'], $secret);
+        $secretPlano = CryptoHelper::decrypt($usuario['two_factor_secret']);
 
-    $otpauth = TotpHelper::getOtpAuthUrl('GymSystem', $usuario['email'], $secret);
+        if (empty($secretPlano)) {
+            $error = "No se pudo leer la configuración de doble factor.";
+            require_once '../app/views/auth/configurar2fa.php';
+            return;
+        }
 
-    require_once '../app/views/auth/configurar2fa.php';
-}
-public function activar2fa() {
-    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_SESSION['user_id'])) {
-        header('Location: /auth/index');
+        $otpauth = TotpHelper::getOtpAuthUrl('GymSystem', $usuario['email'], $secretPlano);
+
+        if (!TotpHelper::verifyCode($secretPlano, $codigo)) {
+            $error = "El código ingresado no es válido.";
+            require_once '../app/views/auth/configurar2fa.php';
+            return;
+        }
+
+        // Activación exitosa en base de datos
+        $usuarioModel->activar2FA($usuario['id']);
+
+        // Si el usuario venía forzado desde el Login (Limbo de Setup),
+        // lo convertimos en una sesión real para dejarlo entrar.
+        if (isset($_SESSION['pending_setup_2fa_user_id'])) {
+            session_regenerate_id(true);
+            
+            $_SESSION['user_id'] = $_SESSION['pending_setup_2fa_user_id'];
+            $_SESSION['user_name'] = $_SESSION['pending_setup_2fa_user_name'];
+            $_SESSION['user_rol'] = $_SESSION['pending_setup_2fa_user_rol'];
+
+            unset($_SESSION['pending_setup_2fa_user_id']);
+            unset($_SESSION['pending_setup_2fa_user_name']);
+            unset($_SESSION['pending_setup_2fa_user_rol']);
+        }
+
+        $_SESSION['success_message'] = "Doble factor activado correctamente.";
+        header('Location: /home/index');
         exit;
     }
-
-    $codigo = trim($_POST['codigo'] ?? '');
-
-    $usuarioModel = new Usuario();
-    $usuario = $usuarioModel->obtenerPorId($_SESSION['user_id']);
-
-    if (!$usuario || empty($usuario['two_factor_secret'])) {
-        $error = "No existe un secreto configurado para activar el doble factor.";
-        require_once '../app/views/auth/configurar2fa.php';
-        return;
-    }
-
-    // Descifrar el secreto guardado en BD
-    $secretPlano = CryptoHelper::decrypt($usuario['two_factor_secret']);
-
-    if (empty($secretPlano)) {
-        $error = "No se pudo leer la configuración de doble factor.";
-        require_once '../app/views/auth/configurar2fa.php';
-        return;
-    }
-
-    // Reconstruir el QR SIEMPRE antes de volver a la vista
-    $otpauth = TotpHelper::getOtpAuthUrl('GymSystem', $usuario['email'], $secretPlano);
-
-    if (!TotpHelper::verifyCode($secretPlano, $codigo)) {
-        $error = "El código ingresado no es válido.";
-        require_once '../app/views/auth/configurar2fa.php';
-        return;
-    }
-
-    $usuarioModel->activar2FA($usuario['id']);
-    $_SESSION['success_message'] = "Doble factor activado correctamente.";
-    header('Location: /home/index');
-    exit;
-}
-
 }

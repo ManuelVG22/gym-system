@@ -72,8 +72,10 @@
                     <?= htmlspecialchars($secret ?? $secretPlano ?? '', ENT_QUOTES, 'UTF-8') ?>
                 </div>
             </div>
+<form method="POST" action="/auth/activar2fa">
+                
+                <input type="hidden" name="csrf_token" value="<?= $_SESSION['csrf_token'] ?? '' ?>">
 
-            <form method="POST" action="/auth/activar2fa">
                 <div class="mb-3">
                     <label for="codigo" class="form-label">Código generado por la app</label>
                     <input 

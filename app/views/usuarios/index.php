@@ -58,23 +58,23 @@
                                 
                                 <?php if($u['id'] != $_SESSION['user_id']): ?>
                                     
-                                    <?php if($u['estado'] == 'activo'): ?>
-                                        <a href="/usuarios/cambiarEstado/<?= $u['id'] ?>/inactivo" 
-                                           class="btn btn-danger btn-sm btn-confirm"
-                                           data-title="¿Bloquear acceso a <?= $u['nombre'] ?>?"
-                                           title="Desactivar cuenta">
-                                            <i class="fas fa-ban"></i>
-                                        </a>
-                                    <?php else: ?>
-                                        <a href="/usuarios/cambiarEstado/<?= $u['id'] ?>/activo" 
-                                           class="btn btn-success btn-sm btn-confirm"
-                                           data-title="¿Reactivar acceso a <?= $u['nombre'] ?>?"
-                                           title="Activar cuenta">
-                                            <i class="fas fa-check"></i>
-                                        </a>
+                                    <form action="/usuarios/cambiarEstado" method="POST" style="display:inline;" class="form-confirm" data-title="¿Cambiar el acceso de <?= $u['nombre'] ?>?">
+                                        <input type="hidden" name="csrf_token" value="<?= $_SESSION['csrf_token'] ?? '' ?>">
+                                        <input type="hidden" name="id" value="<?= $u['id'] ?>">
+                                        
+                                        <?php if($u['estado'] == 'activo'): ?>
+                                            <input type="hidden" name="estado" value="inactivo">
+                                            <button type="submit" class="btn btn-danger btn-sm" title="Desactivar cuenta">
+                                                <i class="fas fa-ban"></i>
+                                            </button>
+                                        <?php else: ?>
+                                            <input type="hidden" name="estado" value="activo">
+                                            <button type="submit" class="btn btn-success btn-sm" title="Activar cuenta">
+                                                <i class="fas fa-check"></i>
+                                            </button>
+                                        <?php endif; ?>
+                                    </form>
                                     <?php endif; ?>
-
-                                <?php endif; ?>
                             </td>
                         </tr>
                         <?php endforeach; ?>
